@@ -32,6 +32,8 @@ internal static class RecoveryWindowCheck
                 INSERT INTO threads VALUES ('slow','启动耗时16秒','D:\RecoveryCheck',1,0,'cli');
                 INSERT INTO threads VALUES ('desktop','桌面占用通过队列续作','D:\RecoveryCheck',1,0,'cli');
                 INSERT INTO threads VALUES ('idle','没有限额中断的对话','D:\RecoveryCheck',1,0,'cli');
+                ALTER TABLE threads ADD COLUMN rollout_path TEXT;
+                UPDATE threads SET rollout_path='C:\sessions\rollout-2026-11-25T10-19-15-desktop_01a21080-0504-72b1-a73d-b432450afa67.jsonl' WHERE id='desktop';
                 """;
             command.ExecuteNonQuery();
         }
@@ -43,7 +45,7 @@ internal static class RecoveryWindowCheck
                 CREATE TABLE thread_turns (thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,status TEXT,error_json TEXT,started_at INTEGER);
                 INSERT INTO thread_turns VALUES ('retry','failed-1',1,'failed','{"codexErrorInfo":"usageLimitExceeded"}',1);
                 INSERT INTO thread_turns VALUES ('slow','failed-1',1,'failed','{"codexErrorInfo":"usageLimitExceeded"}',1);
-                INSERT INTO thread_turns VALUES ('desktop','failed-1',1,'failed','{"codexErrorInfo":"usageLimitExceeded"}',1);
+                INSERT INTO thread_turns VALUES ('01a21080-0504-72b1-a73d-b432450afa67','failed-1',1,'failed','{"codexErrorInfo":"usageLimitExceeded"}',1);
                 INSERT INTO thread_turns VALUES ('idle','done',1,'completed',NULL,1);
                 """;
             command.ExecuteNonQuery();
@@ -120,7 +122,7 @@ internal static class RecoveryWindowCheck
                     {
                         db.Open();
                         using var command = db.CreateCommand();
-                        command.CommandText = "INSERT INTO thread_turns VALUES ('desktop','failed-2',2,'failed','{\"codexErrorInfo\":\"usageLimitExceeded\"}',2)";
+                        command.CommandText = "INSERT INTO thread_turns VALUES ('01a21080-0504-72b1-a73d-b432450afa67','failed-2',2,'failed','{\"codexErrorInfo\":\"usageLimitExceeded\"}',2)";
                         command.ExecuteNonQuery();
                     }
                     server.QueueEntries["desktop"].Clear();

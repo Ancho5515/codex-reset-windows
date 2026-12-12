@@ -5,7 +5,7 @@ public sealed class ThreadHistory {
  public ThreadHistory(string home)=>_home=home;
  public IReadOnlyList<CodexThread> PausedThreads(int limit=1000) {
   var history=Path.Combine(_home,"thread_history_1.sqlite"); if(!File.Exists(history)) return [];
-  var threads=AllThreads(limit).ToDictionary(thread=>thread.ThreadId);
+  var threads=ReadThreads(limit).ToDictionary(row=>row.HistoryId,row=>row.Thread);
   using var db=OpenReadOnly(history); using var cmd=db.CreateCommand();
   cmd.CommandText=@"SELECT t.thread_id,t.turn_id,t.started_at FROM thread_turns t
    WHERE t.status='failed' AND t.error_json LIKE '%usageLimitExceeded%'
@@ -16,7 +16,8 @@ public sealed class ThreadHistory {
    result.Add(thread with { PausedTurnId=rd.GetString(1),Timestamp=rd.IsDBNull(2)?0:rd.GetInt64(2) });
   return result;
  }
- public IReadOnlyList<CodexThread> AllThreads(int limit=1000) {
+ public IReadOnlyList<CodexThread> AllThreads(int limit=1000)=>ReadThreads(limit).Select(row=>row.Thread).ToArray();
+ IReadOnlyList<(CodexThread Thread,string HistoryId)> ReadThreads(int limit) {
   var state=Path.Combine(_home,"state_5.sqlite"); if(!File.Exists(state)) return [];
   using var db=OpenReadOnly(state);
   var columns=new HashSet<string>();
@@ -24,16 +25,24 @@ public sealed class ThreadHistory {
   var title=columns.Contains("name")?"name":"title";
   var activity=columns.Contains("recency_at")?"COALESCE(NULLIF(recency_at,0),updated_at)":"updated_at";
   var projectId=columns.Contains("project_id")?"project_id":"NULL";
+  var rolloutPath=columns.Contains("rollout_path")?"rollout_path":"NULL";
   var projects=ReadProjects(db);
   using var cmd=db.CreateCommand();
-  cmd.CommandText=$"SELECT id,{title},cwd,{activity} AS activity_at,{projectId} FROM threads WHERE archived=0 AND source NOT LIKE '{{\"subagent\"%' ORDER BY activity_at DESC LIMIT $limit";
+  cmd.CommandText=$"SELECT id,{title},cwd,{activity} AS activity_at,{projectId},{rolloutPath} FROM threads WHERE archived=0 AND source NOT LIKE '{{\"subagent\"%' ORDER BY activity_at DESC LIMIT $limit";
   cmd.Parameters.AddWithValue("$limit",limit);
-  var result=new List<CodexThread>();using var rd=cmd.ExecuteReader();
+  var result=new List<(CodexThread Thread,string HistoryId)>();using var rd=cmd.ExecuteReader();
   while(rd.Read()) {
    var id=rd.GetString(0);var name=rd.IsDBNull(1)?null:rd.GetString(1);var cwd=rd.IsDBNull(2)?"":rd.GetString(2);var at=rd.IsDBNull(3)?0:rd.GetInt64(3);var project=rd.IsDBNull(4)?null:rd.GetString(4);
-   result.Add(new(id,string.IsNullOrWhiteSpace(name)?"未命名对话":name.Trim(),cwd,null,at){ProjectName=ResolveProjectName(cwd,project,projects)});
+   var thread=new CodexThread(id,string.IsNullOrWhiteSpace(name)?"未命名对话":name.Trim(),cwd,null,at){ProjectName=ResolveProjectName(cwd,project,projects)};
+   result.Add((thread,ResolveHistoryThreadId(id,rd.IsDBNull(5)?null:rd.GetString(5))));
   }
   return result;
+ }
+ static string ResolveHistoryThreadId(string id,string? rolloutPath) {
+  // 分支历史按当前 rollout 的后缀 ID 投影；展示和发送仍使用原对话 ID。
+  var name=Path.GetFileNameWithoutExtension(rolloutPath)??"";
+  var separator=name.LastIndexOf('_');
+  return separator>=0&&Guid.TryParseExact(name[(separator+1)..],"D",out _)?name[(separator+1)..]:id;
  }
  static IReadOnlyList<(string Id,string Name,string Root)> ReadProjects(SqliteConnection db) {
   using var cmd=db.CreateCommand();cmd.CommandText="SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('projects','project_roots')";

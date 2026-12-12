@@ -37,6 +37,46 @@ public class ThreadHistoryTests {
  }
 
 
+ [Theory]
+ [InlineData("failed","usageLimitExceeded",true)]
+ [InlineData("completed",null,false)]
+ [InlineData("inProgress",null,false)]
+ [InlineData("interrupted",null,false)]
+ [InlineData("failed","other",false)]
+ public void UsesCurrentRolloutBranchWithoutChangingConversationIdentity(string status,string? error,bool eligible) {
+  const string id="01a21067-c1b4-7371-9a3b-77175c740f0b";
+  const string branch="01a21080-0504-72b1-a73d-b432450afa67";
+  var home=Path.Combine(Path.GetTempPath(),"codex-reset-branch-"+Guid.NewGuid().ToString("N"));
+  Directory.CreateDirectory(home);
+  try {
+   using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(home,"state_5.sqlite"),Pooling=false}.ToString())) {
+    db.Open();using var command=db.CreateCommand();command.CommandText=$"""
+     CREATE TABLE threads (id TEXT PRIMARY KEY,title TEXT,cwd TEXT,updated_at INTEGER,archived INTEGER,source TEXT,rollout_path TEXT);
+     INSERT INTO threads VALUES ('{id}','当前对话','D:\\Test',200,0,'vscode','C:\\sessions\\rollout-2026-11-25T10-19-15-{id}_{branch}.jsonl');
+     """;command.ExecuteNonQuery();
+   }
+   using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(home,"thread_history_1.sqlite"),Pooling=false}.ToString())) {
+    db.Open();using var command=db.CreateCommand();command.CommandText=$"""
+     CREATE TABLE thread_turns (thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,status TEXT,error_json TEXT,started_at INTEGER);
+     INSERT INTO thread_turns VALUES ('{id}','old-turn',900,'{(eligible?"interrupted":"failed")}',$oldError,100);
+     INSERT INTO thread_turns VALUES ('{branch}','current-turn',1,$status,$error,200);
+     """;
+    command.Parameters.AddWithValue("$status",status);
+    command.Parameters.AddWithValue("$oldError","{\"codexErrorInfo\":\"usageLimitExceeded\"}");
+    command.Parameters.AddWithValue("$error",error is null?DBNull.Value:$"{{\"codexErrorInfo\":\"{error}\"}}");
+    command.ExecuteNonQuery();
+   }
+   var history=new ThreadHistory(home);
+   Assert.Equal(id,Assert.Single(history.AllThreads()).ThreadId);
+   var paused=history.PausedThreads();
+   if(!eligible) { Assert.Empty(paused);return; }
+   var thread=Assert.Single(paused);
+   Assert.Equal(id,thread.ThreadId);
+   Assert.Equal("current-turn",thread.PausedTurnId);
+   Assert.Equal(200,thread.Timestamp);
+  } finally { SqliteConnection.ClearAllPools();Directory.Delete(home,true); }
+ }
+
  [Fact] public void UsesDesktopNameAndConversationActivityTime() {
   var threads=ReadThreads("""
      CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, name TEXT, cwd TEXT, updated_at INTEGER, updated_at_ms INTEGER, recency_at INTEGER, archived INTEGER, source TEXT);
