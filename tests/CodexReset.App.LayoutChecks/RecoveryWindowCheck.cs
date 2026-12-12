@@ -51,6 +51,8 @@ internal static class RecoveryWindowCheck
             command.ExecuteNonQuery();
         }
         var server = new AppServerStub { RateLimitsResponse = new { rateLimits = new { primary = new { usedPercent = 100 } } } };
+        server.UnsupportedQueues["retry"] = (-32601, "Method not found");
+        server.UnsupportedQueues["slow"] = (-32601, "Method not found");
         server.FailResumeOnce.Add("retry");
         server.StartDelays["slow"] = TimeSpan.FromSeconds(16);
         server.ActiveWriterThreads.Add("desktop");
@@ -151,7 +153,7 @@ internal static class RecoveryWindowCheck
                     }
                     finally { Environment.SetEnvironmentVariable("CODEX_CLI_PATH", oldBinary); }
 
-                    File.WriteAllText(Path.Combine(output, "gui-result.txt"), "PASS: 后台检查额度且界面不显示余量；余量耗尽时不发送，恢复后自动续作；再次限额后等待新的额度恢复或账号变化，不循环提交；首次失败后重试成功；16秒启动独立计时；桌面写入占用转入队列并唤醒；三个中断对话各提交一次；未中断的已选对话不自动发送；手动读取最新轮次且自动不重复入队；断线后清理连接并重新尝试连接。\n" + log.Text);
+                    File.WriteAllText(Path.Combine(output, "gui-result.txt"), "PASS: 后台检查额度且界面不显示余量；余量耗尽时不发送，恢复后自动续作；再次限额后等待新的额度恢复或账号变化，不循环提交；首次失败后重试成功；16秒启动独立计时；桌面对话优先入队并唤醒；三个中断对话各提交一次；未中断的已选对话不自动发送；手动读取最新轮次且自动不重复入队；断线后清理连接并重新尝试连接。\n" + log.Text);
                     ((System.Windows.Forms.Timer)typeof(MainForm).GetField("_timer", Private)!.GetValue(window)!).Stop();
                     result = 0;
                     window.Text = "CodexReset — 续作回归验证（已通过）";

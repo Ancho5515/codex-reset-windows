@@ -23,6 +23,8 @@ internal sealed class AppServerStub : IAsyncDisposable
     public bool FailRateLimitRead { get; set; }
     public TimeSpan RateLimitReadDelay { get; set; }
     public TaskCompletionSource RateLimitReadReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource SecondRateLimitReadReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _rateLimitRequests;
     public object RateLimitsResponse { get; set; } = new
     {
         rateLimits = new { primary = new { usedPercent = 0 }, secondary = new { usedPercent = 0 }, rateLimitReachedType = (string?)null }
@@ -32,6 +34,7 @@ internal sealed class AppServerStub : IAsyncDisposable
     public TaskCompletionSource ResumeReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public HashSet<string> FailStartOnce { get; } = [];
     public HashSet<string> ActiveWriterThreads { get; } = [];
+    public Dictionary<string, (int Code, string Message)> UnsupportedQueues { get; } = [];
     public HashSet<string> FailQueueOnce { get; } = [];
     public HashSet<string> FailQueueListOnce { get; } = [];
     public int QueuePageSize { get; set; } = 50;
@@ -42,6 +45,13 @@ internal sealed class AppServerStub : IAsyncDisposable
     public TimeSpan StartDelay { get; set; }
     public Dictionary<string, TimeSpan> StartDelays { get; } = [];
     public TaskCompletionSource StartReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public volatile bool KeepTurnsRunning = false;
+    public bool ReportIdleBeforeRunningOnce { get; set; }
+    public bool FailThreadReadOnce { get; set; }
+    public bool FailUnsubscribeOnce { get; set; }
+    public int UnsubscribeAttempts { get; private set; }
+    public TaskCompletionSource ActiveThreadReadReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource Unsubscribed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public Dictionary<string, List<string>> Messages { get; } = [];
     public Uri Address { get; }
 
@@ -114,6 +124,7 @@ internal sealed class AppServerStub : IAsyncDisposable
                         AccountRequests++;
                         result = RateLimitsResponse;
                         RateLimitReadReceived.TrySetResult();
+                        if (++_rateLimitRequests == 2) SecondRateLimitReadReceived.TrySetResult();
                         await Task.Delay(RateLimitReadDelay, _stop.Token);
                         break;
                     case string name when name.StartsWith("account/", StringComparison.Ordinal):
@@ -128,9 +139,17 @@ internal sealed class AppServerStub : IAsyncDisposable
                         messages.Add(parameters.GetProperty("input")[0].GetProperty("text").GetString()!);
                         StartReceived.TrySetResult();
                         await Task.Delay(StartDelays.GetValueOrDefault(threadId, StartDelay), _stop.Token);
-                        result = new { turn = new { id = $"{threadId}-{messages.Count}", status = "completed" } };
+                        var turnId = $"{threadId}-{messages.Count}";
+                        if (!KeepTurnsRunning)
+                            await ReplyAsync(new { method = "turn/completed", @params = new { threadId, turn = new { id = turnId, status = "completed" } } });
+                        result = new { turn = new { id = turnId, status = "inProgress" } };
                         break;
                     case "thread/queue/add":
+                        if (UnsupportedQueues.TryGetValue(threadId, out var unsupported))
+                        {
+                            await ReplyAsync(new { id = id.GetInt32(), error = new { code = unsupported.Code, message = unsupported.Message } });
+                            continue;
+                        }
                         if (FailQueueOnce.Remove(threadId))
                         {
                             await ReplyAsync(new { id = id.GetInt32(), error = new { code = -32000, message = "测试队列暂时不可用" } });
@@ -160,8 +179,33 @@ internal sealed class AppServerStub : IAsyncDisposable
                             .Select(entry => new { id = entry.Id, clientUserMessageId = entry.Id, input = entry.Input }).ToArray();
                         result = new { data = page, nextCursor = offset + page.Length < pending.Count ? (offset + page.Length).ToString() : null };
                         break;
-                    case "thread/turns/list":
-                        result = new { data = Messages.TryGetValue(threadId, out var turns) ? turns.Select((_, i) => new { id = $"{threadId}-{i + 1}", status = "completed" }).ToArray() : [], nextCursor = (string?)null };
+                    case "thread/read":
+                        if (FailThreadReadOnce)
+                        {
+                            FailThreadReadOnce = false;
+                            await ReplyAsync(new { id = id.GetInt32(), error = new { code = -32000, message = "测试会话状态暂时不可用" } });
+                            continue;
+                        }
+                        var active = KeepTurnsRunning;
+                        if (ReportIdleBeforeRunningOnce && active)
+                        {
+                            ReportIdleBeforeRunningOnce = false;
+                            active = false;
+                            await ReplyAsync(new { method = "turn/completed", @params = new { threadId, turn = new { id = "previous-turn", status = "completed" } } });
+                        }
+                        if (active) ActiveThreadReadReceived.TrySetResult();
+                        result = new { thread = new { id = threadId, status = new { type = active ? "active" : "idle" } } };
+                        break;
+                    case "thread/unsubscribe":
+                        UnsubscribeAttempts++;
+                        if (FailUnsubscribeOnce)
+                        {
+                            FailUnsubscribeOnce = false;
+                            await ReplyAsync(new { id = id.GetInt32(), error = new { code = -32000, message = "测试取消订阅暂时不可用" } });
+                            continue;
+                        }
+                        Unsubscribed.TrySetResult();
+                        result = new { status = "unsubscribed" };
                         break;
                     default:
                         result = new { };

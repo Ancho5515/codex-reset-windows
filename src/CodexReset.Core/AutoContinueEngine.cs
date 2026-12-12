@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Net.WebSockets;
 using System.Text.Json;
 namespace CodexReset.Core;
 public sealed class AutoContinueEngine(Action<string>? wakeQueuedThread = null)
@@ -5,9 +7,9 @@ public sealed class AutoContinueEngine(Action<string>? wakeQueuedThread = null)
  readonly HashSet<string> _handled=[];
  readonly Dictionary<string,(Task<JsonElement> Task,int Version,bool Queued)> _starting=[];
  readonly Dictionary<string,int> _versions=[];
- int _activeTurns;
- public bool HasActiveContinuations=>Volatile.Read(ref _activeTurns)>0;
- readonly Action<string> _wakeQueuedThread=wakeQueuedThread??WindowsGuiFallback.WakeQueuedThread;
+ readonly Dictionary<string,Task> _directRuns=[];
+ public bool HasActiveContinuations=>_directRuns.Values.Any(task=>!task.IsCompleted);
+ public Task WaitForDirectContinuationAsync(string threadId)=>_directRuns.GetValueOrDefault(threadId,Task.CompletedTask);
  public string? LastError { get; private set; }
  public string? LastDeliveryMessage { get; private set; }
  public bool AlreadyHandled(string id)=>_handled.Contains(id);
@@ -21,36 +23,56 @@ public sealed class AutoContinueEngine(Action<string>? wakeQueuedThread = null)
   using var request=CancellationTokenSource.CreateLinkedTokenSource(ct);
   request.CancelAfter(TimeSpan.FromSeconds(30));
   var stage="恢复对话";
+  var queue=wakeQueuedThread is not null;
   try
   {
    while(true)
    {
     if(!_starting.TryGetValue(threadId,out var start))
     {
-     stage="恢复对话";
-     var queued=false;
-     try{await client.RequestAsync("thread/resume",new{threadId,excludeTurns=true},request.Token);}
-     catch(AppServerRpcException error) when(error.Message.Contains("already has an active writer",StringComparison.OrdinalIgnoreCase))
+     Task<JsonElement>? resume=null;
+     Task<JsonElement>? submission=null;
+     TurnCompletion? completion=null;
+     if(!queue)
      {
-      // 已由桌面端加载的对话交给其持久队列，不能在另一个后台恢复同一写入者。
-      queued=true;
+      stage="等待上次续作释放对话";
+      await WaitForDirectContinuationAsync(threadId).WaitAsync(request.Token);
+      stage="恢复对话";
+      resume=client.RequestAsync("thread/resume",new{threadId,excludeTurns=true});
      }
-     if(canStart is not null&&!await canStart(request.Token))
+     try
      {
-      if(!queued)await client.RequestAsync("thread/unsubscribe",new{threadId},request.Token);
-      LastError="当前发送条件不再满足，已取消尚未发送的指令";
-      return false;
+      if(resume is not null)await resume.WaitAsync(request.Token);
+      if(canStart is not null&&!await canStart(request.Token))
+      {
+       LastError="当前发送条件不再满足，已取消尚未发送的指令";
+       return false;
+      }
+      request.Token.ThrowIfCancellationRequested();
+      stage=queue?"提交桌面队列":"发送续作指令";
+      var input=new[]{new{type="text",text=command}};
+      object parameters=queue?new{threadId,clientUserMessageId=Guid.NewGuid().ToString(),input}:new{threadId,input};
+      if(resume is not null)completion=new TurnCompletion(client,threadId);
+      // 等待超时只停止等待，保留原请求及回执，避免后台已接受指令时重复发送。
+      submission=client.RequestAsync(queue?"thread/queue/add":"turn/start",parameters);
+      start=(submission,_versions.GetValueOrDefault(threadId),queue);
+      _starting[threadId]=start;
      }
-     stage=queued?"提交桌面队列":"发送续作指令";
-     object parameters=queued
-      ?new{threadId,clientUserMessageId=Guid.NewGuid().ToString(),input=new[]{new{type="text",text=command}}}
-      :new{threadId,input=new[]{new{type="text",text=command}}};
-     // 等待超时只停止等待，保留原请求及回执，避免后台已接受指令时重复发送。
-     start=(client.RequestAsync(queued?"thread/queue/add":"turn/start",parameters),_versions.GetValueOrDefault(threadId),queued);
-     _starting[threadId]=start;
+     finally
+     {
+      // 独立跟踪此次恢复，即使调用方停止等待，也在后台完成后释放订阅。
+      if(resume is not null)_directRuns[threadId]=ReleaseDirectThreadAsync(client,threadId,resume,submission,completion);
+     }
     }
     else stage="确认续作指令";
-    var result=await start.Task.WaitAsync(request.Token);
+    JsonElement result;
+    try{result=await start.Task.WaitAsync(request.Token);}
+    catch(AppServerRpcException error) when(start.Queued&&QueueUnsupported(error))
+    {
+     _starting.Remove(threadId);
+     queue=false;
+     continue;
+    }
     if(start.Queued)
     {
      var queueId=result.GetProperty("queuedSubmission").GetProperty("id").GetString();
@@ -70,13 +92,7 @@ public sealed class AutoContinueEngine(Action<string>? wakeQueuedThread = null)
      }
      stage="唤醒桌面对话";
      // 入队回执保留到唤醒成功；唤醒失败时只重试唤醒，不能再次提交消息。
-     _wakeQueuedThread(threadId);
-    }
-    else
-    {
-     var turnId=result.GetProperty("turn").GetProperty("id").GetString()!;
-     Interlocked.Increment(ref _activeTurns);
-     _=ReleaseWhenDone(client,threadId,turnId);
+     wakeQueuedThread!(threadId);
     }
     _starting.Remove(threadId);
     // 旧轮次的迟到回执不能替代本次续作；尚未消费的队列消息可直接用于本次唤醒。
@@ -91,7 +107,6 @@ public sealed class AutoContinueEngine(Action<string>? wakeQueuedThread = null)
    // 后台明确拒绝的请求可以重试；结果未知的请求保留，不能盲目重发。
    if(stage!="核对桌面队列")_starting.Remove(threadId);
    LastError=$"{stage}失败：{error.Message}";
-   try{await client.RequestAsync("thread/unsubscribe",new{threadId},request.Token);}catch{}
    return false;
   }
   catch(OperationCanceledException)
@@ -106,5 +121,80 @@ public sealed class AutoContinueEngine(Action<string>? wakeQueuedThread = null)
    return false;
   }
  }
- async Task ReleaseWhenDone(AppServerClient c,string threadId,string turnId){using var timeout=new CancellationTokenSource(TimeSpan.FromHours(6));try{while(!timeout.IsCancellationRequested){var x=await c.RequestAsync("thread/turns/list",new{threadId},timeout.Token);if(x.TryGetProperty("data",out var data)){foreach(var t in data.EnumerateArray())if(t.GetProperty("id").GetString()==turnId){var s=t.GetProperty("status").GetString();if(s is not ("inProgress" or "queued" or "pending")){await c.RequestAsync("thread/unsubscribe",new{threadId},timeout.Token);return;}}}await Task.Delay(TimeSpan.FromSeconds(10),timeout.Token);}}catch{}finally{Interlocked.Decrement(ref _activeTurns);}}
+ static bool QueueUnsupported(AppServerRpcException error)=>error.Code==-32601||error.Code==-32600&&
+  error.Message.StartsWith("Invalid request: unknown variant `thread/queue/add`",StringComparison.Ordinal);
+
+ static async Task ReleaseDirectThreadAsync(AppServerClient client,string threadId,Task<JsonElement> resume,Task<JsonElement>? submission,TurnCompletion? completion)
+ {
+  using var notifications=completion;
+  try{await resume.ConfigureAwait(false);}
+  catch{return;} // 恢复未成功，当前连接没有取得写入权。
+
+  try
+  {
+   if(submission is null)return;
+   var accepted=await submission.ConfigureAwait(false);
+   var turnId=accepted.GetProperty("turn").GetProperty("id").GetString()!;
+   var finished=notifications!.ForTurn(turnId);
+   var sawActive=false;
+   // 先等本轮的完成通知。回执之后的首次空闲可能仍处于启动间隙。
+   while(client.IsConnected&&!finished.IsCompleted)
+   {
+    var result=await RequestWhileConnectedAsync(client,"thread/read",new{threadId,includeTurns=false},finished).ConfigureAwait(false);
+    if(result is null)return;
+    var state=ThreadStatus(result.Value);
+    if(sawActive&&(state is "idle" or "notLoaded" or "systemError"))return;
+    if(state=="active")sawActive=true;
+    await Task.WhenAny(finished,Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
+   }
+  }
+  catch(AppServerRpcException) { } // 被拒绝的提交也需要释放已恢复的会话。
+  catch(WebSocketException) { } // 连接关闭时，后台会移除该连接的订阅。
+  finally
+  {
+   await RequestWhileConnectedAsync(client,"thread/unsubscribe",new{threadId}).ConfigureAwait(false);
+  }
+ }
+
+ static string? ThreadStatus(JsonElement result)=>
+  result.ValueKind==JsonValueKind.Object&&result.TryGetProperty("thread",out var thread)&&
+  thread.ValueKind==JsonValueKind.Object&&thread.TryGetProperty("status",out var status)&&
+  status.ValueKind==JsonValueKind.Object&&status.TryGetProperty("type",out var type)&&
+  type.ValueKind==JsonValueKind.String?type.GetString():null;
+
+ static async Task<JsonElement?> RequestWhileConnectedAsync(AppServerClient client,string method,object parameters,Task? finished=null)
+ {
+  while(client.IsConnected&&finished?.IsCompleted!=true)
+  {
+   using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+   try{return await client.RequestAsync(method,parameters,timeout.Token).ConfigureAwait(false);}
+   catch(Exception error) when(error is AppServerRpcException or OperationCanceledException or WebSocketException or ObjectDisposedException)
+   {
+    if(client.IsConnected)await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+   }
+  }
+  return null;
+ }
+
+ sealed class TurnCompletion : IDisposable
+ {
+  readonly AppServerClient _client;
+  readonly string _threadId;
+  readonly ConcurrentDictionary<string,TaskCompletionSource> _turns=new();
+
+  public TurnCompletion(AppServerClient client,string threadId)
+  {
+   _client=client;
+   _threadId=threadId;
+   _client.TurnCompleted+=OnCompleted;
+  }
+
+  public Task ForTurn(string turnId)=>Signal(turnId).Task;
+  TaskCompletionSource Signal(string turnId)=>_turns.GetOrAdd(turnId,static _=>new(TaskCreationOptions.RunContinuationsAsynchronously));
+  void OnCompleted(string threadId,string turnId)
+  {
+   if(threadId==_threadId)Signal(turnId).TrySetResult();
+  }
+  public void Dispose()=>_client.TurnCompleted-=OnCompleted;
+ }
 }

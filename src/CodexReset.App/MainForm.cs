@@ -49,7 +49,7 @@ public sealed class MainForm : Form
         _codexHome = codexHome;
         _settingsPath = settingsPath;
         _settings = SettingsStore.Load(settingsPath);
-        _monitor = new(LogContinuation);
+        _monitor = new(LogContinuation, WindowsGuiFallback.GetQueuedThreadWaker());
         SuspendLayout();
         Text = "CodexReset — 对话续作";
         Name = "CodexResetMainWindow";

@@ -15,7 +15,7 @@ public class AutoContinueTests
         await using var client = new AppServerClient();
         await client.ConnectAsync(server.Address);
         await client.InitializeAsync();
-        var monitor = new AutoContinueMonitor(wakeQueuedThread: _ => { });
+        var monitor = new AutoContinueMonitor(wakeQueuedThread: desktop ? _ => { } : null);
         var settings = new AppSettings(true, "继续", ["selected"]);
         CodexThread[] paused = [Paused("selected")];
         Assert.Equal(1, await monitor.TickAsync(client, () => settings, () => paused));
@@ -156,7 +156,7 @@ public class AutoContinueTests
         await using var client = new AppServerClient();
         await client.ConnectAsync(server.Address);
         await client.InitializeAsync();
-        var monitor = new AutoContinueMonitor(wakeQueuedThread: _ => { });
+        var monitor = new AutoContinueMonitor(wakeQueuedThread: desktop ? _ => { } : null);
         var settings = new AppSettings(true, "继续", ["selected"]);
         CodexThread[] paused = [Paused("selected")];
 
@@ -241,16 +241,20 @@ public class AutoContinueTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task RechecksQuotaAfterResumeBeforeSubmitting(bool desktop)
+    public async Task RechecksQuotaBeforeSendingToEitherBackend(bool desktop)
     {
-        await using var server = new AppServerStub { ResumeDelay = TimeSpan.FromMilliseconds(300) };
-        if (desktop) server.ActiveWriterThreads.Add("selected");
+        await using var server = new AppServerStub
+        {
+            ResumeDelay = TimeSpan.FromMilliseconds(300),
+            RateLimitReadDelay = desktop ? TimeSpan.FromMilliseconds(300) : TimeSpan.Zero
+        };
         await using var client = new AppServerClient();
         await client.ConnectAsync(server.Address);
         await client.InitializeAsync();
-        var monitor = new AutoContinueMonitor(wakeQueuedThread: _ => { });
+        var monitor = new AutoContinueMonitor(wakeQueuedThread: desktop ? _ => { } : null);
         var pending = monitor.TickAsync(client, () => new(true, "继续", ["selected"]), () => [Paused("selected")]);
-        await server.ResumeReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var beforeSecondCheck = desktop ? server.RateLimitReadReceived.Task : server.ResumeReceived.Task;
+        await beforeSecondCheck.WaitAsync(TimeSpan.FromSeconds(5));
         server.RateLimitsResponse = new { rateLimits = new { primary = new { usedPercent = 100 } } };
 
         Assert.Equal(0, await pending);
@@ -287,18 +291,22 @@ public class AutoContinueTests
     [InlineData(true, 0)]
     [InlineData(true, 1)]
     [InlineData(true, 2)]
-    public async Task RechecksEligibilityAfterResumeBeforeSubmitting(bool desktop, int change)
+    public async Task RechecksEligibilityBeforeSendingToEitherBackend(bool desktop, int change)
     {
-        await using var server = new AppServerStub { ResumeDelay = TimeSpan.FromMilliseconds(300) };
-        if (desktop) server.ActiveWriterThreads.Add("selected");
+        await using var server = new AppServerStub
+        {
+            ResumeDelay = TimeSpan.FromMilliseconds(300),
+            RateLimitReadDelay = desktop ? TimeSpan.FromMilliseconds(150) : TimeSpan.Zero
+        };
         await using var client = new AppServerClient();
         await client.ConnectAsync(server.Address);
         await client.InitializeAsync();
-        var monitor = new AutoContinueMonitor(wakeQueuedThread: _ => { });
+        var monitor = new AutoContinueMonitor(wakeQueuedThread: desktop ? _ => { } : null);
         var settings = new AppSettings(true, "继续", ["selected"]);
         var paused = new List<CodexThread> { Paused("selected") };
         var pending = monitor.TickAsync(client, () => settings, () => paused);
-        await server.ResumeReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var beforeSend = desktop ? server.SecondRateLimitReadReceived.Task : server.ResumeReceived.Task;
+        await beforeSend.WaitAsync(TimeSpan.FromSeconds(5));
         if (change == 0) settings.SelectedThreadIds.Clear();
         else if (change == 1) settings = settings with { AutoContinue = false };
         else paused.Clear();
@@ -418,11 +426,13 @@ public class AutoContinueTests
         Assert.Equal(0, server.AccountRequests);
     }
 
-    [Fact]
-    public async Task ActiveWriterUsesDesktopQueueWithoutRepeatingTheMessage()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DesktopQueueDoesNotResumeOrSendTwice(bool activeWriter)
     {
         await using var server = new AppServerStub();
-        server.ActiveWriterThreads.Add("selected");
+        if (activeWriter) server.ActiveWriterThreads.Add("selected");
         await using var client = new AppServerClient();
         await client.ConnectAsync(server.Address);
         await client.InitializeAsync();
@@ -434,6 +444,31 @@ public class AutoContinueTests
         Assert.Equal(["继续"], server.QueuedMessages["selected"]);
         Assert.Equal(["selected"], wakes);
         Assert.False(server.Messages.ContainsKey("selected"));
+        Assert.False(server.ResumeReceived.Task.IsCompleted);
+        Assert.Equal(0, server.UnsubscribeAttempts);
+        Assert.False(engine.HasActiveContinuations);
+    }
+
+    [Theory]
+    [InlineData(-32601, "Method not found")]
+    [InlineData(-32600, "Invalid request: unknown variant `thread/queue/add`")]
+    public async Task UnsupportedDesktopQueueUsesDirectContinuation(int code, string message)
+    {
+        await using var server = new AppServerStub();
+        server.UnsupportedQueues["selected"] = (code, message);
+        await using var client = new AppServerClient();
+        await client.ConnectAsync(server.Address);
+        await client.InitializeAsync();
+        var wakes = new List<string>();
+        var engine = new AutoContinueEngine(wakes.Add);
+
+        Assert.True(await engine.ContinueAsync(client, "selected", "继续"));
+        await engine.WaitForDirectContinuationAsync("selected").WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(server.ResumeReceived.Task.IsCompletedSuccessfully);
+        Assert.True(server.Unsubscribed.Task.IsCompletedSuccessfully);
+        Assert.Equal(["继续"], server.Messages["selected"]);
+        Assert.Empty(server.QueuedMessages);
+        Assert.Empty(wakes);
     }
 
     [Fact]
@@ -450,6 +485,7 @@ public class AutoContinueTests
 
         Assert.False(await engine.ContinueAsync(client, "selected", "继续"));
         Assert.Empty(wakes);
+        Assert.False(server.ResumeReceived.Task.IsCompleted);
         Assert.True(await engine.ContinueAsync(client, "selected", "继续"));
         Assert.Equal(["继续"], server.QueuedMessages["selected"]);
         Assert.Equal(["selected"], wakes);
@@ -638,8 +674,74 @@ public class AutoContinueTests
         await server.StartReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
         timeout.Cancel();
         Assert.False(await first);
+        await engine.WaitForDirectContinuationAsync("selected").WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(server.Unsubscribed.Task.IsCompletedSuccessfully);
         Assert.True(await engine.ContinueAsync(client, "selected", "继续"));
         Assert.Equal(["继续"], server.Messages["selected"]);
+    }
+
+    [Fact]
+    public async Task DirectContinuationRetriesReleaseAndWaitsForTheTurnToFinish()
+    {
+        await using var server = new AppServerStub
+        {
+            KeepTurnsRunning = true,
+            FailThreadReadOnce = true,
+            FailUnsubscribeOnce = true
+        };
+        await using var client = new AppServerClient();
+        await client.ConnectAsync(server.Address);
+        await client.InitializeAsync();
+        var engine = new AutoContinueEngine();
+
+        Assert.True(await engine.ContinueAsync(client, "selected", "继续"));
+        await server.ActiveThreadReadReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(engine.HasActiveContinuations);
+        Assert.False(server.Unsubscribed.Task.IsCompleted);
+
+        server.KeepTurnsRunning = false;
+        await engine.WaitForDirectContinuationAsync("selected").WaitAsync(TimeSpan.FromSeconds(6));
+        Assert.True(server.Unsubscribed.Task.IsCompletedSuccessfully);
+        Assert.Equal(2, server.UnsubscribeAttempts);
+        Assert.False(engine.HasActiveContinuations);
+    }
+
+    [Fact]
+    public async Task StartupIdleAndAnOlderCompletionDoNotReleaseTheNewTurn()
+    {
+        await using var server = new AppServerStub { KeepTurnsRunning = true, ReportIdleBeforeRunningOnce = true };
+        await using var client = new AppServerClient();
+        await client.ConnectAsync(server.Address);
+        await client.InitializeAsync();
+        var engine = new AutoContinueEngine();
+
+        Assert.True(await engine.ContinueAsync(client, "selected", "继续"));
+        await server.ActiveThreadReadReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(engine.HasActiveContinuations);
+        Assert.Equal(0, server.UnsubscribeAttempts);
+
+        server.KeepTurnsRunning = false;
+        await engine.WaitForDirectContinuationAsync("selected").WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(server.Unsubscribed.Task.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task CancelledResumeStillReleasesItsSubscriptionWhenTheReplyArrives()
+    {
+        await using var server = new AppServerStub { ResumeDelay = TimeSpan.FromMilliseconds(300) };
+        await using var client = new AppServerClient();
+        await client.ConnectAsync(server.Address);
+        await client.InitializeAsync();
+        var engine = new AutoContinueEngine();
+        using var timeout = new CancellationTokenSource();
+
+        var pending = engine.ContinueAsync(client, "selected", "继续", timeout.Token);
+        await server.ResumeReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        timeout.Cancel();
+        Assert.False(await pending);
+        await engine.WaitForDirectContinuationAsync("selected").WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(server.Unsubscribed.Task.IsCompletedSuccessfully);
+        Assert.Empty(server.Messages);
     }
 
     [Fact]
